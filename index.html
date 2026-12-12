@@ -67,6 +67,7 @@ details.setup summary{min-height:48px;display:flex;align-items:center;font-weigh
     <label for="mode" class="muted">分割方式</label>
     <select id="mode"><option value="sent">依標點合併成完整句子</option><option value="line">依字幕行（每行一句）</option></select>
     <button class="primary" id="load">載入開始練習</button>
+    <button id="wipe" type="button">清除所有練習紀錄</button>
   </div>
   <div class="help">
     <b>怎麼拿到轉錄稿（電腦版 YouTube）：</b>
@@ -144,7 +145,7 @@ details.setup summary{min-height:48px;display:flex;align-items:center;font-weigh
     </div>
     <div class="opts">
       <label>辨識語言<select id="lang"><option value="en-US">英文（美）</option><option value="en-GB">英文（英）</option><option value="en-AU">英文（澳）</option></select></label>
-      <label>辨識方式<select id="srCloud"><option value="0">只用本機（聲音不外傳）</option><option value="1">本機優先，必要時用 Google 雲端</option></select></label>
+      <label>辨識方式<select id="srCloud"><option value="0">只用本機（聲音不外傳）</option><option value="1">本機優先，必要時用雲端（Chrome 是 Google）</option></select></label>
       <label>每句重複<select id="reps"><option value="1">1 次</option><option value="2">2 次</option><option value="3">3 次</option><option value="5">5 次</option><option value="inf">無限循環</option></select></label>
       <label>句後停頓（跟讀時間）<select id="gap"><option value="0">不停頓</option><option value="1">同句長</option><option value="1.5">1.5 倍句長</option><option value="2">2 倍句長</option></select></label>
       <label>播放速度<select id="rate"><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="0.85">0.85x</option><option value="1">1x</option><option value="1.25">1.25x</option></select></label>
@@ -183,7 +184,7 @@ const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;'
 const fmt=t=>{t=Math.max(0,t);const m=Math.floor(t/60),s=Math.floor(t%60);return m+':'+String(s).padStart(2,'0')};
 
 const cfg=Object.assign({reps:'1',gap:'1',rate:'1',lead:'0.1',auto:true,hide:false,lang:'en-US',srCloud:'0',autoScore:false},store.get('shadow:cfg',{}));
-const S={vid:null,raw:'',mode:'sent',segs:[],i:0,adj:{},player:null,ready:false,playing:false,ctrl:true,end:0,rep:0,timer:null,t0:0,tok:0,once:null,scoring:false,stopListen:null,mine:null,last:null};
+const S={vid:null,raw:'',mode:'sent',segs:[],i:0,adj:{},player:null,ready:false,playing:false,ctrl:true,end:0,rep:0,timer:null,t0:0,tok:0,once:null,scoring:false,cancel:false,mic:null,abortListen:null,stopListen:null,mine:null,last:null};
 
 /* ---------- 解析 ---------- */
 function toSec(str){return str.trim().replace(',','.').split(':').map(Number).reduce((a,b)=>a*60+b,0)}
@@ -268,10 +269,13 @@ function scoreText(orig,heard){
 /* ---------- 語音辨識（優先本機，不外傳） ---------- */
 const SR=window.SpeechRecognition||window.webkitSpeechRecognition;
 let srMode=null,srKey='';
+const modeName=()=>srMode==='local'?'本機辨識，聲音不外傳':'瀏覽器的雲端辨識';
+function cancelled(){if(S.cancel){const e=new Error('已取消。');e.cancel=true;throw e}}
 async function prepareSR(){
   if(!SR)throw new Error('這個瀏覽器不支援語音辨識，請用電腦版 Chrome（139 版以上）或 Edge。');
   if(!window.isSecureContext)throw new Error('麥克風只能在 https 或 localhost 網址下使用。');
   const key=cfg.lang+'|'+cfg.srCloud;if(srMode&&srKey===key)return srMode;
+  srMode=null;
   let local=false;
   if(typeof SR.available==='function'){
     try{
@@ -281,70 +285,94 @@ async function prepareSR(){
       else if(st==='downloadable'||st==='downloading'){stat('第一次使用：正在下載本機語音辨識語言包，請稍候…');local=!!(await SR.install(opt))}
     }catch(e){local=false}
   }
+  cancelled();
+  if(key!==cfg.lang+'|'+cfg.srCloud)throw new Error('設定剛剛變更了，請再按一次「跟讀評分」。');
   if(local)srMode='local';
   else if(cfg.srCloud==='1')srMode='cloud';
-  else throw new Error('你的瀏覽器無法在本機辨識這個語言，所以沒有啟動（聲音不會外傳）。若可以接受把聲音送到 Google 雲端辨識，把「辨識方式」改成「本機優先，必要時用 Google 雲端」。');
+  else throw new Error('你的瀏覽器無法在本機辨識這個語言，所以沒有啟動（聲音不會外傳）。若可以接受把聲音交給瀏覽器的雲端辨識（Chrome 是 Google），把「辨識方式」改成「本機優先，必要時用雲端」。');
   srKey=key;return srMode;
 }
 const SRERR={'not-allowed':'麥克風權限被拒絕。請點網址列左邊的圖示 →「麥克風」改成「允許」。','service-not-allowed':'瀏覽器不允許使用語音辨識服務。','audio-capture':'找不到麥克風。','network':'雲端辨識需要網路連線。','language-not-supported':'不支援這個辨識語言。'};
 function listen(sec){
   return new Promise((res,rej)=>{
+    const key=cfg.lang+'|'+cfg.srCloud;
+    if(key!==srKey||(srMode!=='local'&&cfg.srCloud!=='1'))return rej(new Error('設定剛剛變更了，請再按一次「跟讀評分」。'));
     const r=new SR();r.lang=cfg.lang;r.interimResults=true;r.continuous=true;r.maxAlternatives=1;
-    if(srMode==='local')r.processLocally=true;
+    if(srMode==='local'){
+      if(!('processLocally' in r))return rej(new Error('這個瀏覽器無法強制在本機辨識，為了不讓聲音外傳，已停止。'));
+      r.processLocally=true;
+    }
     let fin='',tmp='',ended=false,silT=null,hardT=null;
     const txt=()=>(fin+' '+tmp).trim();
-    const end=()=>{if(ended)return;ended=true;clearTimeout(silT);clearTimeout(hardT);S.stopListen=null;res(txt())};
+    const clear=()=>{clearTimeout(silT);clearTimeout(hardT);S.stopListen=null;S.abortListen=null};
+    const end=()=>{if(ended)return;ended=true;clear();res(txt())};
     const stop=()=>{clearTimeout(silT);clearTimeout(hardT);try{r.stop()}catch(e){}setTimeout(end,1500)};
-    r.onresult=e=>{tmp='';for(let k=e.resultIndex;k<e.results.length;k++){const x=e.results[k];if(x.isFinal)fin+=' '+x[0].transcript;else tmp+=x[0].transcript}
+    const abort=()=>{if(ended)return;ended=true;clear();try{r.abort()}catch(e){}const er=new Error('已取消。');er.cancel=true;rej(er)};
+    r.onresult=e=>{if(ended)return;tmp='';for(let k=e.resultIndex;k<e.results.length;k++){const x=e.results[k];if(x.isFinal)fin+=' '+x[0].transcript;else tmp+=x[0].transcript}
       $('#heard').textContent='聽到：'+txt();clearTimeout(silT);silT=setTimeout(stop,1500)};
-    r.onerror=e=>{if(e.error==='no-speech'||e.error==='aborted')return;ended=true;clearTimeout(silT);clearTimeout(hardT);S.stopListen=null;rej(new Error(SRERR[e.error]||('語音辨識錯誤：'+e.error)))};
+    r.onerror=e=>{if(ended||e.error==='no-speech'||e.error==='aborted')return;ended=true;clear();rej(new Error(SRERR[e.error]||('語音辨識錯誤：'+e.error)))};
     r.onend=end;
-    S.stopListen=stop;
-    hardT=setTimeout(stop,Math.max(6,sec*2.5+3)*1000);
-    try{r.start()}catch(e){ended=true;rej(e)}
+    S.stopListen=stop;S.abortListen=abort;
+    hardT=setTimeout(stop,Math.min(60,Math.max(6,sec*2.5+3))*1000);
+    try{r.start()}catch(e){ended=true;clear();rej(e)}
   });
 }
 
-/* ---------- 錄音（只存在這個分頁的記憶體） ---------- */
+/* ---------- 錄音（只存在這個分頁的記憶體，換句就丟掉） ---------- */
+function killMic(){if(S.mic){S.mic.getTracks().forEach(t=>t.stop());S.mic=null}}
 async function startRec(){
   if(!navigator.mediaDevices||!window.MediaRecorder)return null;
   const stream=await navigator.mediaDevices.getUserMedia({audio:{echoCancellation:true,noiseSuppression:true}});
-  const mr=new MediaRecorder(stream),chunks=[];
-  mr.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};
-  mr.start();
-  return {stop:()=>new Promise(r=>{mr.onstop=()=>{stream.getTracks().forEach(t=>t.stop());r(chunks.length?URL.createObjectURL(new Blob(chunks,{type:mr.mimeType})):null)};try{mr.stop()}catch(e){stream.getTracks().forEach(t=>t.stop());r(null)}})};
+  S.mic=stream;
+  if(S.cancel){killMic();return null}
+  let mr;const chunks=[];
+  try{mr=new MediaRecorder(stream);mr.ondataavailable=e=>{if(e.data.size)chunks.push(e.data)};mr.start()}
+  catch(e){killMic();return null}
+  return {stop:()=>new Promise(r=>{
+    const done=url=>{killMic();r(url)};
+    const t=setTimeout(()=>done(null),3000);
+    mr.onstop=()=>{clearTimeout(t);done(chunks.length?URL.createObjectURL(new Blob(chunks,{type:mr.mimeType})):null)};
+    try{mr.stop()}catch(e){clearTimeout(t);done(null)}
+  })};
 }
+function dropMine(){if(mineAudio){mineAudio.pause();mineAudio=null}if(S.mine){URL.revokeObjectURL(S.mine.url);S.mine=null}}
 let mineAudio=null;
 function playMine(){if(!S.mine)return;if(mineAudio)mineAudio.pause();mineAudio=new Audio(S.mine.url);mineAudio.play().catch(()=>{});stat('播放你的錄音…')}
+/* 取消評分：還沒開始收音就直接取消；正在收音則丟棄這次結果 */
+function cancelScore(){if(!S.scoring)return;S.cancel=true;if(S.abortListen)S.abortListen();killMic()}
 
 function showScore(r,heard){
   S.last={i:S.i,r,heard};
   $('#score').hidden=false;
   $('#pct').textContent=heard?r.pct+'%':'--';
-  $('#snote').textContent=heard?`對上 ${r.list.filter(x=>x.s!=='ms').length} / ${r.list.length} 個字`+(r.extra?`，多說 ${r.extra} 個`:'')+`（${srMode==='local'?'本機辨識':'Google 雲端辨識'}）`:'沒有聽到聲音';
+  $('#snote').textContent=heard?`對上 ${r.list.filter(x=>x.s!=='ms').length} / ${r.list.length} 個字`+(r.extra?`，多說 ${r.extra} 個`:'')+`（${modeName()}）`:'沒有聽到聲音';
   $('#sw').innerHTML=r.list.map(x=>`<span class="${x.s}">${esc(x.w)}</span>`).join(' ');
   $('#heard').textContent=heard?'聽到：'+heard:'';
 }
 function scoreErr(m){$('#score').hidden=false;$('#pct').textContent='--';$('#snote').textContent='';$('#sw').textContent='';$('#heard').textContent=m;stat(m)}
 async function doScore(auto){
-  if(S.scoring){S.stopListen&&S.stopListen();return false}
+  if(S.scoring){if(S.stopListen)S.stopListen();else cancelScore();return false}
   if(!S.segs.length)return false;
   if(!auto){clearWait();if(S.playing){S.playing=false;S.player.pauseVideo()}}
   if(mineAudio)mineAudio.pause();
-  S.scoring=true;$('#sbtn').classList.add('on');$('#sbtn').textContent='說完了';
-  const i=S.i,seg=S.segs[i];let ok=true;
+  S.scoring=true;S.cancel=false;$('#sbtn').classList.add('on');$('#sbtn').textContent='說完了';
+  const i=S.i,seg=S.segs[i];let ok=true,rec=null;
   try{
-    await prepareSR();
-    let rec=null;try{rec=await startRec()}catch(e){rec=null}
+    await prepareSR();cancelled();
+    try{rec=await startRec()}catch(e){rec=null;killMic()}
+    cancelled();
     $('#score').hidden=false;$('#pct').textContent='…';$('#snote').textContent='';$('#sw').textContent='';$('#heard').textContent='聽到：';
-    stat(`請說出這句（${srMode==='local'?'本機辨識，聲音不外傳':'Google 雲端辨識'}）。停頓 1.5 秒會自動結束。`);
+    stat(`請說出這句（${modeName()}）。停頓 1.5 秒會自動結束。`);
     let heard='';
-    try{heard=await listen(seg.e-seg.s)}catch(e){ok=false;scoreErr(e.message)}
-    const url=rec?await rec.stop():null;
-    if(url){if(S.mine)URL.revokeObjectURL(S.mine.url);S.mine={i,url}}
-    if(ok){showScore(scoreText(seg.t,heard),heard);stat(heard?'完成。可按「原句 → 我的」比對語調。':'沒有聽到聲音，按「跟讀評分」再試一次。')}
-  }catch(e){ok=false;scoreErr(e.message)}
-  S.scoring=false;$('#sbtn').classList.remove('on');$('#sbtn').textContent='跟讀評分';
+    try{heard=await listen(seg.e-seg.s)}catch(e){ok=false;if(!e.cancel)scoreErr(e.message)}
+    const url=rec?await rec.stop():null;rec=null;
+    if(url&&ok&&!S.cancel&&S.i===i){dropMine();S.mine={i,url}}else if(url)URL.revokeObjectURL(url);
+    if(ok&&!S.cancel){showScore(scoreText(seg.t,heard),heard);stat(heard?'完成。可按「原句 → 我的」比對語調。':'沒有聽到聲音，按「跟讀評分」再試一次。')}
+  }catch(e){ok=false;if(!e.cancel)scoreErr(e.message)}
+  if(rec)await rec.stop();
+  killMic();
+  if(S.cancel){ok=false;if(!$('#score').hidden&&$('#pct').textContent==='…')$('#score').hidden=true}
+  S.scoring=false;S.cancel=false;$('#sbtn').classList.remove('on');$('#sbtn').textContent='跟讀評分';
   render(false);
   return ok;
 }
@@ -359,7 +387,8 @@ function ytGrab(APP){
   const fail=m=>{try{if(w&&!w.closed)w.close()}catch(e){}alert(m)};
   /* 方法一：讀播放器自己載入的字幕檔（時間精確到毫秒） */
   async function viaCaptions(){
-    const find=()=>performance.getEntriesByType('resource').map(e=>e.name).filter(u=>u.includes('/api/timedtext')&&u.includes('v='+vid)).pop();
+    const okUrl=u=>{try{const x=new URL(u);return x.protocol==='https:'&&x.hostname===location.hostname&&x.pathname==='/api/timedtext'&&x.searchParams.get('v')===vid}catch(e){return false}};
+    const find=()=>performance.getEntriesByType('resource').map(e=>e.name).filter(okUrl).pop();
     let u=find();
     const btn=document.querySelector('.ytp-subtitles-button');
     let toggled=false;
@@ -367,8 +396,10 @@ function ytGrab(APP){
     if(toggled)btn.click();
     if(!u)return null;
     const url=new URL(u,location.href);url.searchParams.set('fmt','json3');url.searchParams.delete('tlang');
-    const t=await (await fetch(url,{credentials:'include'})).text();
-    if(!t.trim())return null;
+    const ac=new AbortController(),to=setTimeout(()=>ac.abort(),10000);
+    let t='';
+    try{const res=await fetch(url,{credentials:'same-origin',redirect:'error',signal:ac.signal});if(!res.ok)return null;t=await res.text()}finally{clearTimeout(to)}
+    if(!t.trim()||t.length>5e6)return null;
     const ev=[];
     for(const e of (JSON.parse(t).events||[])){
       if(!e.segs)continue;
@@ -425,12 +456,12 @@ function importHash(){
   if(!location.hash.startsWith('#import='))return false;
   let d=null;try{d=JSON.parse(decodeURIComponent(location.hash.slice(8)))}catch(e){d=null}
   try{history.replaceState(null,'',location.pathname+location.search)}catch(e){}
-  if(!d||typeof d.raw!=='string'||!/^[\w-]{11}$/.test(d.v||'')){msg('匯入的資料格式不對，請改用手動貼上。','err');return false}
+  if(!d||typeof d.raw!=='string'||d.raw.length>5e6||!/^[\w-]{11}$/.test(d.v||'')){msg('匯入的資料格式不對，請改用手動貼上。','err');return false}
   $('#url').value='https://www.youtube.com/watch?v='+d.v;$('#raw').value=d.raw;
   start(true);$('#setup').open=false;
   return true;
 }
-window.__shadow={parseRaw,toSentences,vidOf,punctRatio,scoreText,words,S,cfg,BM,ytGrab};
+if(/[?&]debug\b/.test(location.search))window.__shadow={parseRaw,toSentences,vidOf,punctRatio,scoreText,words,S,cfg,BM,ytGrab};
 
 /* ---------- 建立句子 ---------- */
 function build(){
@@ -444,7 +475,7 @@ function build(){
 }
 function save(){
   if(!S.vid)return;
-  store.set('shadow:v:'+S.vid,{raw:S.raw,mode:S.mode,i:S.i,adj:S.adj,url:$('#url').value});
+  store.set('shadow:v:'+S.vid,{raw:S.raw,mode:S.mode,i:S.i,adj:S.adj,url:'https://www.youtube.com/watch?v='+S.vid});
   store.set('shadow:last',S.vid);
 }
 function msg(t,kind){$('#msg').textContent=t||'';$('#msg').style.color=kind==='err'?'var(--acc)':''}
@@ -459,6 +490,7 @@ function render(scroll=true){
   $('#time').textContent=x?`${fmt(x.s)} – ${fmt(x.e)}（${(x.e-x.s).toFixed(1)} 秒）`:'';
   $('#cur').textContent=x?x.t:'—';
   $('#cur').classList.toggle('hid',!!cfg.hide);
+  if(S.mine&&S.mine.i!==S.i)dropMine();
   const has=!!(S.mine&&S.mine.i===S.i);$('#mine').disabled=!has;$('#cmp').disabled=!has;
   if(!S.scoring&&!(S.last&&S.last.i===S.i))$('#score').hidden=true;
   document.querySelectorAll('#list li.on').forEach(li=>li.classList.remove('on'));
@@ -496,7 +528,7 @@ function applyRate(){if(S.ready&&S.player.setPlaybackRate)S.player.setPlaybackRa
 function clearWait(){clearTimeout(S.timer);S.timer=null;bar(0)}
 function playSentence(i,keepRep,once){
   if(!S.ready||!S.segs.length)return;
-  if(S.scoring&&S.stopListen)S.stopListen();
+  cancelScore();
   if(mineAudio)mineAudio.pause();
   clearWait();
   S.tok++;S.once=once||null;
@@ -526,7 +558,7 @@ function afterSentence(){
   else if(gap>0){stat('換你說。按空白鍵重播，→ 下一句');bar(gap)}
   else stat(S.i>=S.segs.length-1?'已經是最後一句。':'按空白鍵重播，→ 下一句');
 }
-function stopAll(){if(S.scoring&&S.stopListen)S.stopListen();S.tok++;clearWait();S.playing=false;if(S.ready)S.player.pauseVideo();stat('已暫停。按 K 或「重播」繼續。')}
+function stopAll(){cancelScore();S.tok++;clearWait();S.playing=false;if(S.ready)S.player.pauseVideo();stat('已暫停。按 K 或「重播」繼續。')}
 function idxAt(t){let k=-1;for(let j=0;j<S.segs.length;j++){if(S.segs[j].s-0.05<=t)k=j;else break}return k}
 setInterval(()=>{
   const P=S.player;if(!S.ready||!P||!P.getCurrentTime)return;
@@ -542,9 +574,13 @@ setInterval(()=>{
 function start(fromSaved){
   const vid=vidOf($('#url').value);
   if(!vid){msg('看不懂這個 YouTube 網址。','err');return}
-  const raw=$('#raw').value;
+  let raw=$('#raw').value;
   if(!raw.trim()){msg('請先貼上字幕。','err');return}
   const saved=store.get('shadow:v:'+vid,null);
+  if(saved&&saved.raw&&saved.raw!==raw&&((saved.i||0)>0||Object.keys(saved.adj||{}).length)){
+    const keepOld=!confirm(`這支影片已有練習紀錄（練到第 ${(saved.i||0)+1} 句，${Object.keys(saved.adj||{}).length} 句有微調）。\n\n按「確定」改用新字幕（舊進度和微調會清掉）。\n按「取消」保留原本的字幕和進度。`);
+    if(keepOld){raw=saved.raw;$('#raw').value=raw;if(saved.mode)$('#mode').value=saved.mode;fromSaved=true}
+  }
   S.vid=vid;S.raw=raw;S.mode=$('#mode').value;
   S.adj=saved&&saved.raw===raw?(saved.adj||{}):{};
   const r=build();
@@ -554,14 +590,14 @@ function start(fromSaved){
   clearWait();S.playing=false;
   renderList();render();save();
   msg(`共 ${S.segs.length} 句。`+(r.note?' '+r.note:''));
-  if(!fromSaved)$('#setup').open=false;
+  $('#setup').open=false;
   loadAPI(makePlayer);
 }
 function rebuildKeep(){const i=S.i;const r=build();S.segs=r.segs;S.i=Math.min(i,S.segs.length-1);renderList();render(false);save()}
 
 /* ---------- 事件 ---------- */
 $('#load').addEventListener('click',()=>start(false));
-$('#file').addEventListener('change',e=>{const f=e.target.files[0];if(!f)return;const rd=new FileReader();rd.onload=()=>{$('#raw').value=rd.result;msg('已讀入 '+f.name)};rd.readAsText(f)});
+$('#file').addEventListener('change',e=>{const f=e.target.files[0];if(!f)return;if(f.size>5*1024*1024){msg('字幕檔超過 5 MB，不像正常的字幕檔，已略過。','err');e.target.value='';return}const rd=new FileReader();rd.onload=()=>{$('#raw').value=rd.result;msg('已讀入 '+f.name)};rd.readAsText(f)});
 $('#prev').addEventListener('click',()=>playSentence(S.i-1));
 $('#next').addEventListener('click',()=>playSentence(S.i+1));
 $('#rep').addEventListener('click',()=>playSentence(S.i));
@@ -571,7 +607,7 @@ $('#cont').addEventListener('click',()=>{if(!S.ready||!S.segs.length)return;clea
 $('#sbtn').addEventListener('click',()=>doScore(false));
 $('#mine').addEventListener('click',()=>{clearWait();if(S.playing){S.playing=false;S.player.pauseVideo()}playMine()});
 $('#cmp').addEventListener('click',()=>playSentence(S.i,false,'mine'));
-for(const id of ['reps','gap','rate','lead','lang','srCloud']){const el=$('#'+id);el.value=cfg[id];el.addEventListener('change',()=>{cfg[id]=el.value;store.set('shadow:cfg',cfg);if(id==='rate')applyRate()})}
+for(const id of ['reps','gap','rate','lead','lang','srCloud']){const el=$('#'+id);el.value=cfg[id];el.addEventListener('change',()=>{cfg[id]=el.value;store.set('shadow:cfg',cfg);if(id==='rate')applyRate();if(id==='lang'||id==='srCloud'){srMode=null;srKey='';cancelScore()}})}
 const tog=(id,key,after)=>{const b=$('#'+id);b.setAttribute('aria-pressed',String(!!cfg[key]));b.addEventListener('click',()=>{cfg[key]=!cfg[key];b.setAttribute('aria-pressed',String(cfg[key]));store.set('shadow:cfg',cfg);after&&after()})};
 tog('auto','auto');tog('hide','hide',()=>render(false));tog('autoScore','autoScore');
 document.querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click',()=>{
@@ -596,6 +632,12 @@ $('#bmlink').href=BM;
 $('#bmlink').addEventListener('click',e=>{e.preventDefault();msg('這顆按鈕要「拖曳」到書籤列，不是在這裡按。','err')});
 $('#bmcopy').addEventListener('click',()=>{navigator.clipboard.writeText(BM).then(()=>msg('已複製書籤程式碼。'),()=>msg('複製失敗，請改用拖曳。','err'))});
 window.addEventListener('hashchange',importHash);
+window.addEventListener('pagehide',()=>{cancelScore();killMic();dropMine()});
+$('#wipe').addEventListener('click',()=>{
+  if(!confirm('清除這個瀏覽器裡所有影片的字幕、進度和微調？（播放設定會保留）'))return;
+  try{Object.keys(localStorage).filter(k=>k.startsWith('shadow:v:')||k==='shadow:last').forEach(k=>localStorage.removeItem(k))}catch(e){}
+  dropMine();S.adj={};msg('已清除所有練習紀錄。');
+});
 const last=store.get('shadow:last',null),sv=last&&store.get('shadow:v:'+last,null);
 if(importHash()){}
 else if(sv&&sv.raw){$('#url').value=sv.url||('https://www.youtube.com/watch?v='+last);$('#raw').value=sv.raw;$('#mode').value=sv.mode||'sent';start(true);$('#setup').open=false}
