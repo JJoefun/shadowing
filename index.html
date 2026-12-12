@@ -156,6 +156,7 @@ details.setup summary{min-height:48px;display:flex;align-items:center;font-weigh
       <label>句後停頓（跟讀時間）<select id="gap"><option value="0">不停頓</option><option value="1">同句長</option><option value="1.5">1.5 倍句長</option><option value="2">2 倍句長</option></select></label>
       <label>播放速度<select id="rate"><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="0.85">0.85x</option><option value="1">1x</option><option value="1.25">1.25x</option></select></label>
       <label>句首提前<select id="lead"><option value="0">0 秒</option><option value="0.1">0.1 秒</option><option value="0.3">0.3 秒</option></select></label>
+      <label>句尾延長<select id="tail"><option value="auto">自動（依字幕精確度）</option><option value="0">0 秒</option><option value="0.3">0.3 秒</option><option value="0.6">0.6 秒</option><option value="1">1 秒</option></select></label>
     </div>
     <div class="tog">
       <button id="loop" aria-pressed="false">單句循環</button>
@@ -190,7 +191,7 @@ const store={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v)
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=t=>{t=Math.max(0,t);const m=Math.floor(t/60),s=Math.floor(t%60);return m+':'+String(s).padStart(2,'0')};
 
-const cfg=Object.assign({reps:'1',gap:'1',rate:'1',lead:'0.1',auto:true,hide:false,lang:'en-US',srCloud:'0',autoScore:false,vol:100,prevReps:'1'},store.get('shadow:cfg',{}));
+const cfg=Object.assign({reps:'1',gap:'1',rate:'1',lead:'0.1',auto:true,hide:false,lang:'en-US',srCloud:'0',autoScore:false,vol:100,prevReps:'1',tail:'auto'},store.get('shadow:cfg',{}));
 const S={vid:null,raw:'',mode:'sent',segs:[],i:0,adj:{},player:null,ready:false,playing:false,ctrl:true,end:0,rep:0,timer:null,t0:0,tok:0,once:null,scoring:false,cancel:false,mic:null,abortListen:null,stopListen:null,mine:null,last:null};
 
 /* ---------- 解析 ---------- */
@@ -198,6 +199,18 @@ function toSec(str){return str.trim().replace(',','.').split(':').map(Number).re
 function clean(t){return t.replace(/<[^>]+>/g,'').replace(/&nbsp;/g,' ').replace(/&amp;/g,'&').replace(/&lt;/g,'<').replace(/&gt;/g,'>').replace(/&#39;/g,"'").replace(/&quot;/g,'"').replace(/\s+/g,' ').trim()}
 const TS=/^\s*((?:\d+:)?\d{1,2}:\d{2}(?:[.,]\d+)?)\s*(.*)$/;
 const DUR=/^(\d+\s*(hours?|minutes?|seconds?|小時|分鐘|分|秒)[,，\s]*)+$/i;
+/* 行內逐字時間（YouTube 自動字幕 / VTT 的 <00:00:01.480> 標記） */
+const ITS=/<(?:\d+:)?\d{1,2}:\d{2}[.,]\d{3}>/;
+function lineWords(ln,cueS){
+  const parts=ln.split(/<((?:\d+:)?\d{1,2}:\d{2}[.,]\d{3})>/);
+  let t='',time=cueS;const w=[];
+  parts.forEach((x,k)=>{
+    if(k%2){time=toSec(x);return}
+    const c=clean(x);if(!c)return;
+    if(t)t+=' ';w.push({o:t.length,s:time});t+=c;
+  });
+  return {t,w};
+}
 function parseRaw(raw){
   raw=raw.replace(/\r/g,'').replace(/^﻿/,'');
   let segs=[];
@@ -207,7 +220,11 @@ function parseRaw(raw){
       const m=ln.match(/((?:\d+:)?\d{1,2}:\d{2}[.,]\d+)\s*-->\s*((?:\d+:)?\d{1,2}:\d{2}[.,]\d+)/);
       if(m){cur={s:toSec(m[1]),e:toSec(m[2]),t:''};segs.push(cur);continue}
       if(!ln.trim()){cur=null;continue}
-      if(cur){const c=clean(ln);if(c&&c!==last){cur.t+=(cur.t?' ':'')+c;last=c}}
+      if(!cur)continue;
+      if(ITS.test(ln)){
+        const lw=lineWords(ln,cur.s);
+        if(lw.t&&lw.t!==last){const base=cur.t?cur.t.length+1:0;cur.w=(cur.w||[]).concat(lw.w.map(x=>({o:x.o+base,s:x.s})));cur.t+=(cur.t?' ':'')+lw.t;last=lw.t}
+      }else{const c=clean(ln);if(c&&c!==last){cur.t+=(cur.t?' ':'')+c;last=c}}
     }
     segs=segs.filter(x=>x.t);
   }else{
@@ -230,10 +247,19 @@ const END=/[.?!…。？！]+["'”’)\]]*(?=\s|$)/g;
 const ABBR=/(?:^|\s)(Mr|Mrs|Ms|Dr|Prof|Sr|Jr|St|vs|etc|e\.g|i\.e|U\.S|U\.K|No)\.$/i;
 function toSentences(segs){
   let txt='';const map=[];
-  segs.forEach(x=>{if(txt)txt+=' ';map.push({o:txt.length,n:x.t.length,s:x.s,e:x.e});txt+=x.t});
-  const at=p=>{let k=map.length-1;while(k>0&&map[k].o>p)k--;const m=map[k];const r=Math.min(1,Math.max(0,(p-m.o)/Math.max(1,m.n)));return m.s+r*(m.e-m.s)};
+  segs.forEach(x=>{if(txt)txt+=' ';map.push({o:txt.length,n:x.t.length,s:x.s,e:x.e,w:x.w});txt+=x.t});
+  const at=(p,end)=>{
+    let k=map.length-1;while(k>0&&map[k].o>p)k--;
+    const m=map[k],q=p-m.o;
+    if(m.w&&m.w.length){
+      if(end){const nx=m.w.find(x=>x.o>=q);return nx?nx.s:m.e}
+      let w=null;for(const x of m.w){if(x.o<=q)w=x;else break}
+      if(w)return w.s;
+    }
+    const r=Math.min(1,Math.max(0,q/Math.max(1,m.n)));return m.s+r*(m.e-m.s);
+  };
   const out=[];let st=0,m;
-  const push=(a,b)=>{const raw=txt.slice(a,b),t=raw.trim();if(!t)return;const a2=a+raw.length-raw.trimStart().length;out.push({s:at(a2),e:at(b),t})};
+  const push=(a,b)=>{const raw=txt.slice(a,b),t=raw.trim();if(!t)return;const a2=a+raw.length-raw.trimStart().length;out.push({s:at(a2),e:at(b,true),t})};
   END.lastIndex=0;
   while((m=END.exec(txt))){
     const b=m.index+m[0].length;
@@ -410,11 +436,14 @@ function ytGrab(APP){
     const ev=[];
     for(const e of (JSON.parse(t).events||[])){
       if(!e.segs)continue;
-      const tx=e.segs.map(s=>s.utf8||'').join('').replace(/\s+/g,' ').trim();
-      if(tx)ev.push({s:e.tStartMs/1000,e:(e.tStartMs+(e.dDurationMs||2000))/1000,tx});
+      const st=e.tStartMs||0,timed=e.segs.length>1&&e.segs.some(x=>x.tOffsetMs!=null);
+      let tx='';
+      for(const x of e.segs){const u=(x.utf8||'').replace(/\s+/g,' ');if(!u.trim())continue;tx+=timed?'<'+tc((st+(x.tOffsetMs||0))/1000)+'>'+u:u}
+      tx=tx.trim();
+      if(tx.replace(/<[^>]*>/g,'').trim())ev.push({s:st/1000,e:(st+(e.dDurationMs||2000))/1000,tx});
     }
     ev.forEach((x,k)=>{const n=ev[k+1];if(n&&n.s>x.s&&x.e>n.s)x.e=n.s});
-    return ev.length>=3?ev.map(x=>tc(x.s)+' --> '+tc(x.e)+'\n'+x.tx+'\n').join('\n'):null;
+    return ev.length>=3?'WEBVTT\n\n'+ev.map(x=>tc(x.s)+' --> '+tc(x.e)+'\n'+x.tx+'\n').join('\n'):null;
   }
   /* 方法二：打開「轉錄稿」面板，從畫面讀出每一行 */
   async function viaPanel(){
@@ -474,12 +503,16 @@ if(/[?&]debug\b/.test(location.search))window.__shadow={parseRaw,toSentences,vid
 function build(){
   const base=parseRaw(S.raw);let note='';
   if(!base.length)return {segs:[],note:'讀不到任何帶時間戳的字幕，請確認有連時間一起複製。'};
+  S.prec=base.some(x=>x.w&&x.w.length)?'word':base.every(x=>Number.isInteger(x.s))?'sec':'ms';
   let segs;
   if(S.mode==='sent'&&punctRatio(base)<0.3){segs=base.map(x=>({...x}));note='這份字幕幾乎沒有句號問號（多半是自動字幕），已改成「依字幕行」分割。'}
   else segs=S.mode==='sent'?toSentences(base):base.map(x=>({...x}));
   segs.forEach((x,k)=>{const a=S.adj[S.mode+':'+k];if(a){x.s=Math.max(0,x.s+(a.s||0));x.e=Math.max(x.s+0.3,x.e+(a.e||0))}});
+  if(S.prec==='word')note+=(note?' ':'')+'使用逐字時間切句（最精準）。';
+  else if(S.prec==='sec')note+=(note?' ':'')+'這份字幕時間只精確到「秒」，切點可能差到 1 秒，「句尾延長」設「自動」時會多播 0.8 秒。用「匯入 Shadowing」書籤抓字幕會準很多。';
   return {segs,note};
 }
+function tailPad(){return cfg.tail==='auto'?(S.prec==='sec'?0.8:S.prec==='word'?0.25:0.15):+cfg.tail}
 function save(){
   if(!S.vid)return;
   store.set('shadow:v:'+S.vid,{raw:S.raw,mode:S.mode,i:S.i,adj:S.adj,url:'https://www.youtube.com/watch?v='+S.vid});
@@ -549,7 +582,7 @@ function playSentence(i,keepRep,once){
   S.i=Math.max(0,Math.min(S.segs.length-1,i));
   if(!keepRep)S.rep=0;
   const x=S.segs[S.i];
-  S.ctrl=true;S.end=x.e;S.t0=performance.now();
+  S.ctrl=true;S.end=x.e+tailPad();S.t0=performance.now();
   S.player.seekTo(Math.max(0,x.s-(+cfg.lead)),true);
   S.player.playVideo();
   S.playing=true;
@@ -621,7 +654,7 @@ $('#cont').addEventListener('click',()=>{if(!S.ready||!S.segs.length)return;clea
 $('#sbtn').addEventListener('click',()=>doScore(false));
 $('#mine').addEventListener('click',()=>{clearWait();if(S.playing){S.playing=false;S.player.pauseVideo()}playMine()});
 $('#cmp').addEventListener('click',()=>playSentence(S.i,false,'mine'));
-for(const id of ['reps','gap','rate','lead','lang','srCloud']){const el=$('#'+id);el.value=cfg[id];el.addEventListener('change',()=>{cfg[id]=el.value;store.set('shadow:cfg',cfg);if(id==='rate')applyRate();if(id==='lang'||id==='srCloud'){srMode=null;srKey='';cancelScore()}})}
+for(const id of ['reps','gap','rate','lead','tail','lang','srCloud']){const el=$('#'+id);el.value=cfg[id];el.addEventListener('change',()=>{cfg[id]=el.value;store.set('shadow:cfg',cfg);if(id==='rate')applyRate();if(id==='lang'||id==='srCloud'){srMode=null;srKey='';cancelScore()}})}
 $('#vol').addEventListener('input',e=>setVol(+e.target.value));
 function syncLoop(){$('#loop').setAttribute('aria-pressed',String(cfg.reps==='inf'))}
 function toggleLoop(){
