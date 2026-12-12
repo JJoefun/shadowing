@@ -27,7 +27,7 @@ header .muted{color:#9aa0a8}
 #warn{display:none;background:var(--acc);color:#fff;padding:12px 16px;font-size:15px}
 #warn code{background:rgba(0,0,0,.2);padding:1px 5px;border-radius:4px}
 </style>
-<header><div class="wrap"><h1>Shadowing 跟讀練習</h1><span class="muted">← 上一句　→ 下一句　空白鍵 重播　K 暫停/繼續　S 跟讀評分　H 隱藏文字</span></div></header>
+<header><div class="wrap"><h1>Shadowing 跟讀練習</h1><span class="muted">← 上一句　→ 下一句　空白鍵 重播　K 暫停/繼續　L 單句循環　↑↓ 音量　S 跟讀評分　H 隱藏文字</span></div></header>
 <div id="warn"></div>
 
 <style>
@@ -143,15 +143,22 @@ details.setup summary{min-height:48px;display:flex;align-items:center;font-weigh
       <div id="sw" class="sw"></div>
       <div id="heard" class="muted"></div>
     </div>
+    <style>
+    .vol{display:flex;align-items:center;gap:10px;font-size:14px;color:var(--mute)}
+    .vol input{flex:1;accent-color:var(--acc);min-height:44px}
+    .vol b{min-width:3.2em;text-align:end;color:var(--ink);font-variant-numeric:tabular-nums}
+    </style>
+    <div class="vol"><label for="vol">影片音量</label><input type="range" id="vol" min="0" max="100" step="5"><b id="volv">100%</b></div>
     <div class="opts">
       <label>辨識語言<select id="lang"><option value="en-US">英文（美）</option><option value="en-GB">英文（英）</option><option value="en-AU">英文（澳）</option></select></label>
       <label>辨識方式<select id="srCloud"><option value="0">只用本機（聲音不外傳）</option><option value="1">本機優先，必要時用雲端（Chrome 是 Google）</option></select></label>
-      <label>每句重複<select id="reps"><option value="1">1 次</option><option value="2">2 次</option><option value="3">3 次</option><option value="5">5 次</option><option value="inf">無限循環</option></select></label>
+      <label>每句重複<select id="reps"><option value="1">1 次</option><option value="2">2 次</option><option value="3">3 次</option><option value="5">5 次</option><option value="inf">無限循環（按下一句才換）</option></select></label>
       <label>句後停頓（跟讀時間）<select id="gap"><option value="0">不停頓</option><option value="1">同句長</option><option value="1.5">1.5 倍句長</option><option value="2">2 倍句長</option></select></label>
       <label>播放速度<select id="rate"><option value="0.5">0.5x</option><option value="0.75">0.75x</option><option value="0.85">0.85x</option><option value="1">1x</option><option value="1.25">1.25x</option></select></label>
       <label>句首提前<select id="lead"><option value="0">0 秒</option><option value="0.1">0.1 秒</option><option value="0.3">0.3 秒</option></select></label>
     </div>
     <div class="tog">
+      <button id="loop" aria-pressed="false">單句循環</button>
       <button id="auto" aria-pressed="true">自動下一句</button>
       <button id="hide" aria-pressed="false">隱藏文字</button>
       <button id="cont">整段連播</button>
@@ -183,7 +190,7 @@ const store={get(k,d){try{const v=localStorage.getItem(k);return v?JSON.parse(v)
 const esc=s=>String(s).replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const fmt=t=>{t=Math.max(0,t);const m=Math.floor(t/60),s=Math.floor(t%60);return m+':'+String(s).padStart(2,'0')};
 
-const cfg=Object.assign({reps:'1',gap:'1',rate:'1',lead:'0.1',auto:true,hide:false,lang:'en-US',srCloud:'0',autoScore:false},store.get('shadow:cfg',{}));
+const cfg=Object.assign({reps:'1',gap:'1',rate:'1',lead:'0.1',auto:true,hide:false,lang:'en-US',srCloud:'0',autoScore:false,vol:100,prevReps:'1'},store.get('shadow:cfg',{}));
 const S={vid:null,raw:'',mode:'sent',segs:[],i:0,adj:{},player:null,ready:false,playing:false,ctrl:true,end:0,rep:0,timer:null,t0:0,tok:0,once:null,scoring:false,cancel:false,mic:null,abortListen:null,stopListen:null,mine:null,last:null};
 
 /* ---------- 解析 ---------- */
@@ -522,7 +529,14 @@ function makePlayer(){
   S.player=new YT.Player('yt',{host:'https://www.youtube-nocookie.com',videoId:S.vid,playerVars:pv,
     events:{onReady:()=>{S.ready=true;applyRate();stat('準備好了：按「重播」或空白鍵播放這一句。')},onError:e=>ytErr(e.data)}});
 }
-function applyRate(){if(S.ready&&S.player.setPlaybackRate)S.player.setPlaybackRate(+cfg.rate)}
+function applyRate(){if(S.ready&&S.player.setPlaybackRate)S.player.setPlaybackRate(+cfg.rate);applyVol()}
+function applyVol(){
+  const v=Math.max(0,Math.min(100,Math.round(+cfg.vol)||0));
+  $('#vol').value=v;$('#volv').textContent=v+'%';
+  if(!S.ready||!S.player.setVolume)return;
+  S.player.setVolume(v);if(v===0)S.player.mute();else S.player.unMute();
+}
+function setVol(v){cfg.vol=Math.max(0,Math.min(100,v));store.set('shadow:cfg',cfg);applyVol();stat('影片音量 '+cfg.vol+'%')}
 
 /* ---------- 練習邏輯 ---------- */
 function clearWait(){clearTimeout(S.timer);S.timer=null;bar(0)}
@@ -608,6 +622,17 @@ $('#sbtn').addEventListener('click',()=>doScore(false));
 $('#mine').addEventListener('click',()=>{clearWait();if(S.playing){S.playing=false;S.player.pauseVideo()}playMine()});
 $('#cmp').addEventListener('click',()=>playSentence(S.i,false,'mine'));
 for(const id of ['reps','gap','rate','lead','lang','srCloud']){const el=$('#'+id);el.value=cfg[id];el.addEventListener('change',()=>{cfg[id]=el.value;store.set('shadow:cfg',cfg);if(id==='rate')applyRate();if(id==='lang'||id==='srCloud'){srMode=null;srKey='';cancelScore()}})}
+$('#vol').addEventListener('input',e=>setVol(+e.target.value));
+function syncLoop(){$('#loop').setAttribute('aria-pressed',String(cfg.reps==='inf'))}
+function toggleLoop(){
+  if(cfg.reps==='inf')cfg.reps=cfg.prevReps&&cfg.prevReps!=='inf'?cfg.prevReps:'1';
+  else{cfg.prevReps=cfg.reps;cfg.reps='inf'}
+  $('#reps').value=cfg.reps;store.set('shadow:cfg',cfg);syncLoop();
+  stat(cfg.reps==='inf'?'單句循環：這句會一直重播，按「下一句」或 → 才換句。':'已關閉單句循環。');
+}
+$('#loop').addEventListener('click',toggleLoop);
+$('#reps').addEventListener('change',syncLoop);
+syncLoop();applyVol();
 const tog=(id,key,after)=>{const b=$('#'+id);b.setAttribute('aria-pressed',String(!!cfg[key]));b.addEventListener('click',()=>{cfg[key]=!cfg[key];b.setAttribute('aria-pressed',String(cfg[key]));store.set('shadow:cfg',cfg);after&&after()})};
 tog('auto','auto');tog('hide','hide',()=>render(false));tog('autoScore','autoScore');
 document.querySelectorAll('[data-f]').forEach(b=>b.addEventListener('click',()=>{
@@ -624,6 +649,9 @@ document.addEventListener('keydown',e=>{
   else if(k==='k'||k==='K'){e.preventDefault();if(S.playing||S.timer||(S.ready&&S.player.getPlayerState()===1))stopAll();else playSentence(S.i)}
   else if(k==='h'||k==='H'){e.preventDefault();$('#hide').click()}
   else if(k==='s'||k==='S'){e.preventDefault();doScore(false)}
+  else if(k==='l'||k==='L'){e.preventDefault();toggleLoop()}
+  else if(k==='ArrowUp'){e.preventDefault();setVol(+cfg.vol+10)}
+  else if(k==='ArrowDown'){e.preventDefault();setVol(+cfg.vol-10)}
 });
 
 /* ---------- 開檔檢查 & 還原上次進度 ---------- */
